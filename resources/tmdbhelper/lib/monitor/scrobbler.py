@@ -1,8 +1,14 @@
 from jurialmunkey.window import get_property
 from jurialmunkey.ftools import cached_property
+from threading import RLock
+from time import monotonic
 from tmdbhelper.lib.addon.plugin import get_setting
 from tmdbhelper.lib.addon.logger import kodi_log
 from tmdbhelper.lib.addon.tmdate import set_timestamp
+from tmdbhelper.lib.addon.thread import SafeThread
+
+
+SCROBBLE_HEARTBEAT_INTERVAL = 300
 
 
 class PlayerScrobbler():
@@ -19,6 +25,10 @@ class PlayerScrobbler():
         self.stopped = False
         self.started = False
         self.syncing = False
+        self._heartbeat_inflight = False
+        self._heartbeat_last = None
+        self._heartbeat_thread = None
+        self._scrobble_lock = RLock()
 
     def playerstring_get_tmdb_type(self):
         tmdb_type = self.playerstring.get('tmdb_type')
@@ -121,13 +131,53 @@ class PlayerScrobbler():
     def trakt_scrobbling(self, method):
         if method not in ('start', 'stop'):
             return
-        self.trakt_item['progress'] = self.progress
-        self.trakt_api.get_api_request(
-            f'https://api.trakt.tv/scrobble/{method}',
-            postdata=self.trakt_item,
-            headers=self.trakt_api.headers,
-            method='json'
-        )
+        with self._scrobble_lock:
+            if self.stopped:
+                return
+            self.trakt_item['progress'] = self.progress
+            self.trakt_api.get_api_request(
+                f'https://api.trakt.tv/scrobble/{method}',
+                postdata=self.trakt_item,
+                headers=self.trakt_api.headers,
+                method='json'
+            )
+
+    def heartbeat_due(self, current_time=None, force=False):
+        if not self.started or self.stopped or self.syncing:
+            return False
+        if self._heartbeat_inflight:
+            return False
+        if force or self._heartbeat_last is None:
+            return True
+        current_time = monotonic() if current_time is None else current_time
+        return current_time - self._heartbeat_last >= SCROBBLE_HEARTBEAT_INTERVAL
+
+    def _heartbeat_worker(self):
+        try:
+            self.trakt_scrobbling('start')
+        finally:
+            self._heartbeat_inflight = False
+
+    def wait_for_heartbeat(self, timeout=5):
+        if not self._heartbeat_thread or not self._heartbeat_inflight:
+            return
+        self._heartbeat_thread.join(timeout)
+
+    @is_scrobbling
+    def heartbeat(self, tmdb_type, tmdb_id, force=False, background=True):
+        if not self.is_match(tmdb_type, tmdb_id):
+            return False
+        current_time = monotonic()
+        if not self.heartbeat_due(current_time=current_time, force=force):
+            return False
+        self._heartbeat_last = current_time
+        self._heartbeat_inflight = True
+        if not background:
+            self._heartbeat_worker()
+            return True
+        self._heartbeat_thread = SafeThread(target=self._heartbeat_worker)
+        self._heartbeat_thread.start()
+        return True
 
     @is_scrobbling
     def start(self, tmdb_type, tmdb_id):
@@ -138,6 +188,7 @@ class PlayerScrobbler():
         kodi_log(f'SCROBBLER: [Start] {self.content_id} -- {self.progress:.2f}%', 2)
         self.trakt_scrobbling('start')
         self.started = True
+        self._heartbeat_last = monotonic()
 
     @is_scrobbling
     def pause(self, tmdb_type, tmdb_id):
@@ -147,12 +198,15 @@ class PlayerScrobbler():
     def stop(self, tmdb_type, tmdb_id):
         if not self.started or self.stopped:
             return
-        kodi_log(f'SCROBBLER: [Stop] {self.content_id} -- {self.progress:.2f}%', 2)
-        self.trakt_scrobbling('stop') if not self.syncing else None
-        self.set_kodi_watched()
-        self.set_tmdb_ratings()
-        self.update_stats()
-        self.stopped = True
+        with self._scrobble_lock:
+            if self.stopped:
+                return
+            kodi_log(f'SCROBBLER: [Stop] {self.content_id} -- {self.progress:.2f}%', 2)
+            self.trakt_scrobbling('stop') if not self.syncing else None
+            self.set_kodi_watched()
+            self.set_tmdb_ratings()
+            self.update_stats()
+            self.stopped = True
 
     @is_scrobbling
     @is_trakt_authorized

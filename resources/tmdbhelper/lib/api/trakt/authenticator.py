@@ -49,7 +49,11 @@ class TraktAuthenticator:
         return bool(self.access_token)
 
     def authorize(self, forced=False):
-        if not self.is_authorized and forced:
+        if (
+            not self.is_authorized
+            and forced
+            and self.trakt_stored_access_token.authorization_failure != 'transient'
+        ):
             self.ask_to_login()
         return self.is_authorized
 

@@ -27,6 +27,9 @@ class TraktStoredAccessToken:
 
     def __init__(self, trakt_api):
         self.trakt_api = trakt_api
+        # Keep transport failures separate from an invalid/expired account. A
+        # startup DNS/API outage must not be presented as a login request.
+        self.authorization_failure = None
 
     @cached_property
     def timestamp_id(self):
@@ -116,15 +119,22 @@ class TraktStoredAccessToken:
         return False
 
     def confirm_authorization(self):
-        response = self.trakt_api.get_simple_api_request(
-            self.check_auth_url,
-            headers=self.trakt_api.get_headers(self.access_token)
-        )
+        self.authorization_failure = None
+        try:
+            response = self.trakt_api.get_simple_api_request(
+                self.check_auth_url,
+                headers=self.trakt_api.get_headers(self.access_token)
+            )
+        except Exception:
+            self.authorization_failure = 'transient'
+            return False
         try:
             status_code = response.status_code
         except AttributeError:
+            self.authorization_failure = 'transient'
             return False
         if status_code != 200:
+            self.authorization_failure = 'unauthorized' if status_code == 401 else 'transient'
             return False
         self.update_traktisauth_property()
         self.kodi_log('Trakt authentication token confirmed.')
